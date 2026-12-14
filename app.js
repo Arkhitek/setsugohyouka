@@ -6,6 +6,7 @@
 
   // === State ===
   let rawData = [];
+  let deformationOffset = 0;
   let header = [];
   // envelopeData: 現在表示・編集中の包絡線（表示用に間引き済みの場合あり）
   let envelopeData = [];
@@ -92,6 +93,7 @@
   // === Elements ===
   const gammaInput = document.getElementById('gammaInput');
   const loadInput = document.getElementById('loadInput');
+  const deformationOffsetInput = document.getElementById('deformationOffset');
   const pasteGammaButton = document.getElementById('pasteGammaButton');
   const pasteLoadButton = document.getElementById('pasteLoadButton');
   const alpha_factor = document.getElementById('alpha_factor');
@@ -566,6 +568,20 @@
   // === Events ===
   gammaInput.addEventListener('input', handleDirectInput);
   loadInput.addEventListener('input', handleDirectInput);
+  deformationOffsetInput.addEventListener('input', () => {
+    if(deformationOffsetInput.validity.badInput) return;
+    const offset = deformationOffsetInput.value === '' ? 0 : deformationOffsetInput.valueAsNumber;
+    if(!Number.isFinite(offset) || offset === deformationOffset) return;
+
+    setDeformationOffset(offset);
+    clearTimeout(_autoRunTimer);
+    if(pointEditDialog.style.display !== 'none') closePointEditDialog();
+    window._selectedEnvelopePoint = -1;
+    window._selectedEnvelopePoints = [];
+    if(rawData.length || editedEnvelopeBySide[getCurrentSide()]){
+      processDataDirect({keepEditHistory: true});
+    }
+  });
   async function pasteFromClipboard(target){
     try{
       const text = await navigator.clipboard.readText();
@@ -814,23 +830,36 @@
 
 
   function clearInputData(){
+    clearTimeout(_autoRunTimer);
     gammaInput.value = '';
     loadInput.value = '';
+    deformationOffsetInput.value = '0';
+    deformationOffset = 0;
     rawData = [];
+    originalEnvelopeBySide = {};
+    for(const side of Object.keys(editedEnvelopeBySide)){
+      editedEnvelopeBySide[side] = null;
+      editedDirtyBySide[side] = false;
+    }
+    historyStack = [];
+    redoStack = [];
+    updateHistoryButtons();
+    clearAnalysisResults();
+    plotDiv.innerHTML = '';
+  }
+
+  function clearAnalysisResults(){
     envelopeData = null;
     analysisResults = {};
-    
-  // 自動解析化に伴い、旧ボタンの状態管理は不要
-  if(downloadExcelButton) downloadExcelButton.disabled = true;
-  if(generatePdfButton) generatePdfButton.disabled = true;
-    if(undoButton) undoButton.disabled = true;
-  if(redoButton) redoButton.disabled = true;
-  if(openPointEditButton) openPointEditButton.disabled = true;
-  historyStack = [];
-  redoStack = [];
-    plotDiv.innerHTML = '';
+    cachedEnvelopeRange = null;
+    if(downloadExcelButton) downloadExcelButton.disabled = true;
+    if(generatePdfButton) generatePdfButton.disabled = true;
+    if(_keydownHandler){
+      document.removeEventListener('keydown', _keydownHandler);
+      _keydownHandler = null;
+    }
     // 結果表示リセット
-  ['val_pmax','val_py','val_dy','val_K','val_pu','val_dv','val_du','val_mu','val_ds','val_p0_a','val_p0_b','val_p0','val_pa'].forEach(id=>{
+    ['val_pmax','val_py','val_dy','val_K','val_pu','val_dv','val_du','val_mu','val_ds','val_p0_a','val_p0_b','val_p0','val_pa'].forEach(id=>{
       const el = document.getElementById(id); if(el) el.textContent='-';
     });
   }
@@ -1279,6 +1308,22 @@
   }
 
   // === Direct Input Handling ===
+  function setDeformationOffset(offset){
+    const change = offset - deformationOffset;
+    if(change === 0) return;
+    deformationOffset = offset;
+    rawData.forEach(point => { point.gamma = point.gamma0 - offset; });
+
+    // 編集した点は、オフセットの変更分だけ横方向に移動する。
+    const envelopes = [
+      ...Object.values(editedEnvelopeBySide), ...Object.values(originalEnvelopeBySide),
+      ...historyStack, ...redoStack
+    ];
+    for(const envelope of envelopes){
+      if(envelope) envelope.forEach(point => { point.gamma -= change; });
+    }
+  }
+
   function handleDirectInput(){
     const gammaText = gammaInput.value.trim();
     const loadText = loadInput.value.trim();
@@ -1319,8 +1364,8 @@
 
         parsed.push({
           Load: lNum,
-          gamma: gNum,
-          gamma0: gNum // 直接入力の場合は補正なし
+          gamma: gNum - deformationOffset,
+          gamma0: gNum
         });
       }
 
@@ -1344,7 +1389,7 @@
 
       // 最低3点以上で自動解析（2点以下だと線形近似など不安定）
       if(rawData.length >= 3){
-        setTimeout(() => processDataDirect(), 50);
+        scheduleAutoRun(50);
       }
     } catch(err) {
       console.error('データ解析エラー:', err);
@@ -1356,13 +1401,14 @@
   // 手動 processData 廃止（自動解析は processDataDirect 使用）
 
   // === Direct Input Processing ===
-  function processDataDirect(){
+  function processDataDirect({keepEditHistory = false} = {}){
     try {
       const alpha = parseFloat(alpha_factor.value);
       const side = envelope_side.value;
       const delta_u_max = parseFloat(max_ultimate_deformation.value);
       if(!isFinite(alpha) || !isFinite(delta_u_max) || delta_u_max <= 0){
         console.warn('入力値が不正です');
+        if(keepEditHistory) renderRawDataOnly();
         return;
       }
 
@@ -1416,16 +1462,21 @@
         renderResults(analysisResults);
         if(downloadExcelButton) downloadExcelButton.disabled = false;
         if(generatePdfButton) generatePdfButton.disabled = false;
-        historyStack = [cloneEnvelope(envelopeData)];
-        redoStack = [];
-        updateHistoryButtons();
+        if(!keepEditHistory){
+          historyStack = [cloneEnvelope(envelopeData)];
+          redoStack = [];
+          updateHistoryButtons();
+        }
         return;
       }
 
       // 生データからフル包絡線生成
       const fullEnvelope = generateEnvelope(rawData, side);
-      if(fullEnvelope.length === 0){
-        console.warn('包絡線生成失敗');
+      if(rawData.length < 3 || fullEnvelope.length === 0){
+        historyStack = [];
+        redoStack = [];
+        updateHistoryButtons();
+        renderRawDataOnly();
         return;
       }
       // 指標計算は常にフル包絡線を使用（精度優先）
@@ -2435,6 +2486,29 @@
   }
 
   // === Rendering ===
+  function makeRawDataTrace(){
+    return {
+      x: rawData.map(pt => pt.gamma),
+      y: rawData.map(pt => pt.Load),
+      mode: 'lines+markers',
+      name: '実験データ',
+      line: {color: 'lightblue', width: 1},
+      marker: {color: 'lightblue', size: 4},
+      hoverinfo: 'skip'
+    };
+  }
+
+  function renderRawDataOnly(){
+    clearAnalysisResults();
+    relayoutHandlerAttached = false;
+    Plotly.newPlot(plotDiv, [makeRawDataTrace()], {
+      title: '荷重-変形関係',
+      xaxis: {title: '変形 δ (mm)'},
+      yaxis: {title: '荷重 P (kN)'},
+      height: 600
+    }, {displaylogo: false}).catch(err => console.warn('実験データの描画エラー:', err));
+  }
+
   function renderPlot(envelope, results){
     const { Pmax, Py, Py_gamma, lineI, lineII, lineIII, lineV, lineVI, delta_u, delta_v, p0_a, p0_b } = results;
 
@@ -2474,16 +2548,8 @@
     const yRangeSafe = sanitizeRange(ranges && ranges.yRange, -1, 1);
     
     // 包絡線データを編集可能にするための状態管理
-    let editableEnvelope = envelope.map(pt => ({...pt}));    // Original raw data (all points) - showing positive and negative loads
-    const trace_rawdata = {
-      x: rawData.map(pt => pt.gamma), // rad
-      y: rawData.map(pt => pt.Load), // Keep original sign
-      mode: 'lines+markers',
-      name: '実験データ',
-      line: {color: 'lightblue', width: 1},
-      marker: {color: 'lightblue', size: 4},
-      hoverinfo: 'skip' // 試験データのホバーを無効化し、包絡線点を優先
-    };
+    let editableEnvelope = envelope.map(pt => ({...pt}));
+    const trace_rawdata = makeRawDataTrace();
 
     // Envelope line - keep original sign
     const trace_env = {
@@ -2914,6 +2980,7 @@
       document.removeEventListener('keydown', _keydownHandler);
     }
     const handleKeydown = function(e){
+      if(e.target === deformationOffsetInput) return;
       // Delキーで選択中の点を削除（単一点 or 複数点）
       if(e.key === 'Delete' || e.key === 'Del'){
         // Box/Lasso selectで複数選択がある場合
@@ -3278,7 +3345,17 @@
         }
       });
       if(newEnv.length < 2){ alert('Envelope シートに有効なデータが不足しています'); return; }
-      envelopeData = newEnv;
+      clearTimeout(_autoRunTimer);
+      let importedOffset = 0;
+      const wsSettings = wb.getWorksheet('Settings');
+      if(wsSettings){
+        wsSettings.eachRow(row => {
+          const value = row.getCell(2).value;
+          if(row.getCell(1).value === 'オフセット変形' && Number.isFinite(value)) importedOffset = value;
+        });
+      }
+      setDeformationOffset(importedOffset);
+      deformationOffsetInput.value = importedOffset;
       envelopeData = newEnv;
       // フル包絡線を側別キャッシュへ保持
       const inferredSide = (function(){
@@ -3311,15 +3388,21 @@
       const wsInput = wb.getWorksheet('InputData');
       if(wsInput){
         const newRaw = [];
+        const hasOriginalDeformation = wsInput.getCell('C1').value === 'gamma0';
         wsInput.eachRow((row,rowNumber)=>{
           if(rowNumber===1) return;
           const g = row.getCell(1).value;
           const p = row.getCell(2).value;
+          const original = hasOriginalDeformation ? row.getCell(3).value : null;
           if(typeof g === 'number' && typeof p === 'number'){
-            newRaw.push({gamma: g, Load: p, gamma0: g});
+            newRaw.push({gamma: g, Load: p, gamma0: Number.isFinite(original) ? original : g + importedOffset});
           }
         });
-        if(newRaw.length >= 3){ rawData = newRaw; }
+        if(newRaw.length >= 3){
+          rawData = newRaw;
+          gammaInput.value = newRaw.map(point => point.gamma0).join('\n');
+          loadInput.value = newRaw.map(point => point.Load).join('\n');
+        }
       }
       // Summary シートから設定値復元（日本語含）
       const wsSummary = wb.getWorksheet('Summary');
@@ -3694,8 +3777,8 @@
       let wsInput = wb.getWorksheet('InputData');
       if(!wsInput) wsInput = wb.addWorksheet('InputData');
       // ヘッダ再設定と既存データクリア
-      wsInput.spliceRows(1, wsInput.rowCount, ['gamma','Load']);
-      rawData.forEach(pt => wsInput.addRow([pt.gamma, pt.Load]));
+      wsInput.spliceRows(1, wsInput.rowCount, ['gamma','Load','gamma0']);
+      rawData.forEach(pt => wsInput.addRow([pt.gamma, pt.Load, pt.gamma0]));
       wsInput.columns.forEach(c=> c.width = 18);
       for(let i=2;i<=wsInput.rowCount;i++){
         const cg = wsInput.getCell(i,1); if(typeof cg.value==='number') cg.numFmt='0.000000';
@@ -3723,12 +3806,13 @@
       wsSettings.addRow(['耐力低減係数 α', Number(alpha_factor.value), '']);
       wsSettings.addRow(['最大変位 δmax', maxDu, 'mm']);
       wsSettings.addRow(['評価対象包絡線', envSideLabel, '']);
+      wsSettings.addRow(['オフセット変形', deformationOffset, 'mm']);
       // 体裁
       wsSettings.columns.forEach(c=> c.width = 22);
       for(let i=2;i<=wsSettings.rowCount;i++){
         const label = wsSettings.getCell(i,1).value;
         const cell = wsSettings.getCell(i,2);
-        if(typeof cell.value === 'number'){
+        if(typeof cell.value === 'number' && label !== 'オフセット変形'){
           if(label === '最大変位 δmax') cell.numFmt = '#,##0'; else cell.numFmt = '#,##0.00';
         }
       }
